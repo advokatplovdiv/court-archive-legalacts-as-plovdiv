@@ -19,7 +19,21 @@ ECLI = ECLI:BG:<код на съда>:<година на акта>:<година
 обикновено друго IP) се пуска веднага от скрипта, изчаква паузата без заявки и продължава. Разписанието е резерва. Броячът и краят на паузата се пазят в state.
 Обща номерация (15.12): при окръжните (DC) видове 01 и 05, при административните (AD) 06 и 07 са една поредица
 номера - номер, свален като единия вид, не се пита като другия (без заявка; спирането не се променя). Вж. SHARED.
+Досваляне на празните номера (16.12): след всяка готова година на делото - празните номера между първия и
+последния намерен се пробват в по-късни години на акта (дела без акт в годината на завеждане и следващата).
+ОС (DC) видове 01 и 09: година +2, +3, +4 (до LAST_ACT_YEAR). При зададен "max" (РС Пловдив): година +1 за номерата
+в първите 75% (там основното обхождане пробва само годината на делото). Вж. gap_offsets(), gap_pass().
+Разпределение (01.01.2027): общата таблица (court-archive-legalacts-status, build.py) пише assign.json -
+кой работник поема чакащ съд от чужда опашка. Свършил работник (всички задачи готови) поема последните чакащи
+съдилища от най-дългата опашка; собственикът ги пропуска (ако още не ги е започнал) и не ги показва в status.json.
+Поетите се добавят в края на plan.json с "from": <откъде>. Вж. apply_assign(), given_skip().
+plan.json "stop_empty": true - спира по-старите години на делото след две поредни години без нито един акт
+(етап 3: пловдивските съдилища 2009-2000, 01.01.2027).
 plan.json "last_act_year": задача може да сваля актове и след 2020 г. (съдилища без ЕПЕП и dela.bg; по подразбиране 2020).
+plan.json "only_decisions": true - сваля само актовете "Решение"; другите се отбелязват в .ids и не се свалят
+(районните съдилища, 17.12; наказателните НОХД/ЧНД/НЧХД не се свалят изобщо, АНД/ЧАНД - чрез only_case_kinds).
+plan.json "act_kinds": ["Решение", "Определение"] - сваля само тези видове актове (вместо only_decisions;
+РС Пловдив, Варна, Бургас и София - решения и определения, 17.12).
 plan.json "only_case_kinds": {"02": ["АНД", "ЧАНД"]} - за този вид сваля само тези дела (по "Вид на делото"),
 другите (НОХД, ЧНД...) се пропускат след първата заявка. "start": {"година": {"вид": номер}} - откъде да почне.
 """
@@ -338,6 +352,19 @@ class Store:
             COUNTS[court] = c
         log(f"{court}: вече свалени {len(self.done)} акта")
 
+    def mark(self, rec):
+        """Актът е видян, но не се сваля (only_decisions): само в .ids - да не се пита пак и да се брои номерът
+        за общата номерация и досвалянето; в .jsonl.gz не се записва."""
+        rec = dict(rec, text="")
+        year = rec["act_date"][-4:] if re.search(r"\d{4}$", rec.get("act_date", "")) else "unknown"
+        if year not in self.files:
+            d = self.dir / year
+            d.mkdir(parents=True, exist_ok=True)
+            base = d / RUN_ID
+            self.files[year] = (gzip.open(f"{base}.jsonl.gz", "at", encoding="utf-8"), open(f"{base}.ids", "a"))
+        self.files[year][1].write(rec["guid"] + "\n")
+        self.done.add(rec["guid"])
+
     def add(self, rec):
         year = rec["act_date"][-4:] if re.search(r"\d{4}$", rec.get("act_date", "")) else "unknown"
         if year not in self.files:
@@ -364,6 +391,53 @@ COUNTS = json.loads((STATE / "counts.json").read_text(encoding="utf-8")) if (STA
 ST = {}
 COUNT = {"found": 0, "numbers": 0, "skipped": 0}
 
+# ---------- разпределение между работниците (01.01.2027) ----------
+ASSIGN_URL = "https://raw.githubusercontent.com/advokatplovdiv/court-archive-legalacts-status/main/assign.json"
+ME = os.environ.get("GITHUB_REPOSITORY", "").split("/")[-1].replace("court-archive-legalacts-", "")
+GIVEN = set()                               # "съд|етап" - предадени на друг работник
+
+
+def tkey(t):
+    return f'{t["court"]}|{t.get("phase", 1)}'
+
+
+def apply_assign():
+    """Чете assign.json: пропуска предадените задачи и добавя поетите в края на plan.json."""
+    if COURT or not ME:
+        return
+    try:
+        r = requests.get(f"{ASSIGN_URL}?t={int(time.time())}", timeout=30)
+        if r.status_code != 200:
+            return
+        a = r.json().get("assign", [])
+    except Exception as e:  # noqa
+        log("assign.json не се прочете:", e)
+        return
+    GIVEN.update(f'{x["court"]}|{x["phase"]}' for x in a if x.get("from") == ME)
+    have = {tkey(t) for t in PLAN}
+    added = 0
+    for x in a:
+        if x.get("to") != ME or f'{x["court"]}|{x["phase"]}' in have:
+            continue
+        t = dict(x["task"], **{"from": x["from"]})
+        PLAN.append(t)
+        have.add(tkey(t))
+        added += 1
+        log(f"Поето от {x['from']}: {t.get('label', t['court'])}, етап {t.get('phase', 1)}")
+    if added:
+        (ROOT / "plan.json").write_text(json.dumps(PLAN, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def given_skip(i, t):
+    """Задачата е предадена на друг работник и тук не е започвана."""
+    if tkey(t) not in GIVEN:
+        return False
+    if i < ST["task"]:
+        return f'{t["court"]} (предаден)' in ST.get("done_tasks", [])
+    if i == ST["task"]:
+        return ST["year_i"] == 0 and ST["kind_i"] == 0 and ST["n"] == 1 and "vlist" not in ST
+    return True
+
 
 def load_state():
     p = STATE / STATE_NAME
@@ -376,13 +450,15 @@ def write_status():
     """status.json за общата таблица: съд, период, докъде е стигнал, брой решения и други актове."""
     out = []
     for i, t in enumerate(PLAN):
+        if given_skip(i, t):
+            continue
         c = COUNTS.get(t["court"], {})
         st = "готово" if i < ST["task"] else ("чака" if i > ST["task"] else "върви")
         at = ""
         if i == ST["task"] and ST["year_i"] < len(t["case_years"]):
             at = f'{t["case_years"][ST["year_i"]]} вид {t["kinds"][min(ST["kind_i"], len(t["kinds"]) - 1)]} № {ST["n"]}'
         out.append({"court": t["court"], "label": t.get("label", t["court"]), "phase": t.get("phase", 1),
-                    "years": f'{t["case_years"][0]}-{t["case_years"][-1]}', "state": st, "at": at,
+                    "years": f'{t["case_years"][0]}-{t["case_years"][-1]}', "state": st, "at": at, "from": t.get("from", ""),
                     "decisions": c.get("Решение", 0) + c.get("Присъда", 0),
                     "other": sum(v for k, v in c.items() if k not in ("Решение", "Присъда"))})
     (ROOT / "status.json").write_text(json.dumps({"repo": os.environ.get("GITHUB_REPOSITORY", ""),
@@ -398,6 +474,9 @@ def save_state():
 
 
 def push_safe(paths, msg):
+    paths = [p for p in paths if (ROOT / p).exists()]   # без data/ "git add" пада и нищо не се записва (w10, 16.12)
+    if not paths:
+        return
     subprocess.run(["git", "add", "-A", *paths], cwd=ROOT)
     if subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=ROOT).returncode == 0:
         return
@@ -417,7 +496,7 @@ def commit(msg):
     save_state()
     write_status()
     if os.environ.get("GITHUB_ACTIONS"):
-        push_safe(["data", "state", "status.json"], msg)
+        push_safe(["data", "state", "status.json", "plan.json"], msg)
     LAST_COMMIT = time.time()
 
 
@@ -453,6 +532,11 @@ def fetch_one(task, store, e):
     d = meta.get("act_date", "")
     if d[-4:].isdigit() and int(d[-4:]) > LAST_ACT_YEAR:
         return "ok"                       # от 2021 г. насам - има го в ЕПЕП
+    allowed = task.get("act_kinds") or (["Решение"] if task.get("only_decisions") else None)
+    if allowed and meta.get("act_kind") not in allowed:
+        store.mark(dict(meta, guid=e))    # само решенията (Колио 17.12: районните без определения, разпореждания и др.)
+        COUNT["skipped"] += 1
+        return "ok"
     st, c = get(f"{BASE}/GetActContent/{e}")
     if st == "fail":
         return "fail"
@@ -597,6 +681,138 @@ def zero_kind_years(task, store):
     return [[y, k] for y in task["case_years"] for k in task["kinds"] if (str(y), k) not in have]
 
 
+# ---------- досваляне на празните номера (16.12) ----------
+GAP_DC_OFFSETS = (2, 3, 4)
+
+
+def gap_offsets(task, cy, kind):
+    """Отмествания на годината на акта спрямо годината на делото, които досвалянето пробва за празен номер."""
+    if task.get("max", {}).get(str(cy), {}).get(kind):
+        offs = (1,)                               # основното обхождане (late=False) не е пробвало следващата година
+    elif task["code"].startswith("DC") and kind in ("01", "09"):
+        offs = GAP_DC_OFFSETS
+    else:
+        offs = ()
+    return [o for o in offs if cy + o <= LAST_ACT_YEAR]
+
+
+def gap_numbers(task, store, cy, kind):
+    """Празни номера за досваляне (възходящо)."""
+    mine, other = set(), set()
+    sib = SHARED.get((task["code"][:2], kind), ())
+    for e in store.done:
+        p = e.split(":")[4]
+        if p[:4] != str(cy):
+            continue
+        try:
+            n = int(p[6:11])
+        except ValueError:
+            continue
+        if p[4:6] == kind:
+            mine.add(n)
+        elif p[4:6] in sib:
+            other.add(n)
+    mx = task.get("max", {}).get(str(cy), {}).get(kind)
+    if mx:
+        start = task.get("start", {}).get(str(cy), {}).get(kind, 1)
+        rng = range(max(1, start), int(0.75 * mx) + 1)
+    elif mine:
+        rng = range(min(mine), max(mine))
+    else:
+        return []
+    return [n for n in rng if n not in mine and n not in other]
+
+
+def gap_probe(task, store, cy, kind, n, offs):
+    """Пробва празен номер в по-късните години. Брой намерени актове или None при отказ."""
+    total = 0
+    for o in offs:
+        f, failed, final = probe_year(task, store, cy + o, cy, kind, n)
+        if failed:
+            return None
+        if f:
+            total = f
+            ay = cy + o + 1
+            while not final and ay <= LAST_ACT_YEAR:     # както probe_number: до решение, и през празни години
+                f, failed, final = probe_year(task, store, ay, cy, kind, n)
+                if failed:
+                    return None
+                total += f
+                ay += 1
+            return total
+    return 0
+
+
+def gap_pass(ti, cy):
+    """Досваляне за една година на делото на задача ti. True = готово, False = прекъснато."""
+    global LAST_ACT_YEAR
+    task = PLAN[ti]
+    LAST_ACT_YEAR = int(task.get("last_act_year", DEFAULT_LAST_ACT_YEAR))
+    court = task["court"]
+    store = STORES[court] if court in STORES else STORES.setdefault(court, Store(court))
+    if "gl" not in ST:
+        lst = []
+        for kind in task["kinds"]:
+            offs = gap_offsets(task, cy, kind)
+            if offs:
+                lst += [[kind, n] for n in gap_numbers(task, store, cy, kind)]
+        ST.update(gl=lst, gi=0)
+        if lst:
+            log(f"{court} {cy}: досваляне на {len(lst)} празни номера")
+        save_state()
+    gs = ST.setdefault("gapstats", {}).setdefault(court, {}).setdefault(str(cy), {"probed": 0, "found_cases": 0, "acts": 0})
+    while ST["gi"] < len(ST["gl"]):
+        if time_left() < 300 or STOP or END:
+            return False
+        kind, n = ST["gl"][ST["gi"]]
+        before = COUNT["found"]
+        f = gap_probe(task, store, cy, kind, n, gap_offsets(task, cy, kind))
+        if f is None:
+            if STOP or END:
+                return False
+            continue
+        gs["probed"] += 1
+        got = COUNT["found"] - before          # само свалени актове (без прескочени НОХД и вече свалени)
+        if got:
+            gs["found_cases"] += 1
+            gs["acts"] += got
+            COUNT["gap_found"] = COUNT.get("gap_found", 0) + 1
+        ST["gi"] += 1
+        if ST["gi"] % 100 == 0:
+            log(f"{court} {cy} досваляне: {ST['gi']}/{len(ST['gl'])}, намерени дела {gs['found_cases']}, заявки {REQS}")
+            save_state()
+    log(f"{court} {cy} досваляне - готово: пробвани {gs['probed']}, намерени дела {gs['found_cases']} ({gs['acts']} акта)")
+    ST.pop("gl", None); ST.pop("gi", None)
+    return True
+
+
+def run_gapq():
+    """Опашка от досвалявания [задача, година]. True = празна, False = прекъснато."""
+    q = ST.setdefault("gapq", [])
+    while q:
+        ti, cy = q[0]
+        if not gap_pass(ti, cy):
+            return False
+        q.pop(0)
+        commit(f"legalacts: {PLAN[ti]['court']} досваляне дела от {cy} г. - готово {RUN_ID}")
+    return True
+
+
+def init_gapq():
+    """Еднократно: досваляне за вече готовите години (преди 16.12)."""
+    if ST.get("gapv"):
+        return
+    q = ST.setdefault("gapq", [])
+    for ti, t in enumerate(PLAN):
+        if ti < ST["task"]:
+            q += [[ti, y] for y in t["case_years"]]
+        elif ti == ST["task"]:
+            q += [[ti, y] for y in t["case_years"][:ST["year_i"]]]
+    ST["gapv"] = 1
+    log(f"Досваляне на празните номера: на опашка {len(q)} години")
+    save_state()
+
+
 def run_task(task):
     global LAST_ACT_YEAR
     LAST_ACT_YEAR = int(task.get("last_act_year", DEFAULT_LAST_ACT_YEAR))
@@ -612,10 +828,24 @@ def run_task(task):
             ST.update(kind_i=ST["kind_i"] + 1, n=1, misses=0, disc=0)
             save_state()
         ST.update(year_i=ST["year_i"] + 1, kind_i=0, n=1, misses=0, disc=0)
+        ST.setdefault("gapq", []).append([ST["task"], cy])
         commit(f"legalacts: {court} дела от {cy} г. - готово {RUN_ID}")
+        if not run_gapq():
+            return False
+        if task.get("stop_empty"):
+            cnt = sum(1 for e in store.done if e.split(":")[4][:4] == str(cy))
+            ST["empty_run"] = 0 if cnt else ST.get("empty_run", 0) + 1
+            if ST["empty_run"] >= 2 and ST["year_i"] < len(years):
+                log(f"{court}: две поредни години без актове (до {cy} г.) - по-старите години не се търсят")
+                ST["year_i"] = len(years)
+                save_state()
     # проверка накрая: видове/години без актове - още веднъж с търсене откъде започват номерата
     if "vlist" not in ST:
-        ST.update(vlist=zero_kind_years(task, store), vi=0, n=1, misses=0, disc=0)
+        vl = zero_kind_years(task, store)
+        if task.get("stop_empty"):              # само години с поне един акт от друг вид
+            yrs = {e.split(":")[4][:4] for e in store.done}
+            vl = [v for v in vl if str(v[0]) in yrs]
+        ST.update(vlist=vl, vi=0, n=1, misses=0, disc=0)
         if ST["vlist"]:
             log(f"{court}: повторна проверка на {ST['vlist']}")
         save_state()
@@ -624,7 +854,11 @@ def run_task(task):
         if not scan(task, store, y, k):
             return False
         ST.update(vi=ST["vi"] + 1, n=1, misses=0, disc=0)
+        if [ST["task"], y] not in ST.setdefault("gapq", []):
+            ST["gapq"].append([ST["task"], y])
         save_state()
+    if not run_gapq():
+        return False
     ST.pop("vlist", None); ST.pop("vi", None)
     return True
 
@@ -640,21 +874,39 @@ def main():
         cycle_pause()
     log(f"legalacts {COURT or 'всички'}, пускане {RUN_ID}, пауза {PAUSE} сек, време {MAX_MINUTES} мин, MISS_LIMIT {MISS_LIMIT}, "
         f"цикъл {CYCLE_LIMIT} заявки / {CYCLE_PAUSE // 60} мин, в цикъла вече {CYCLE}")
-    while ST["task"] < len(PLAN) and time_left() > 300 and not STOP:
+    init_gapq()
+    apply_assign()
+    gap_ok = run_gapq()
+    while gap_ok and time_left() > 300 and not STOP and not END:
+        if ST["task"] >= len(PLAN):
+            n0 = len(PLAN)
+            apply_assign()                    # свършил работник - поема чакащи съдилища (ако общата таблица е дала)
+            if len(PLAN) == n0:
+                break
+            commit(f"legalacts: поети съдилища {RUN_ID}")
         task = PLAN[ST["task"]]
-        log(f"Задача {ST['task'] + 1}/{len(PLAN)}: {task['court']}")
+        fresh = ST["year_i"] == 0 and ST["kind_i"] == 0 and ST["n"] == 1 and "vlist" not in ST
+        if fresh:
+            apply_assign()                    # преди всяка нова задача - дали не е дадена на друг
+        if given_skip(ST["task"], task):
+            log(f"Задача {ST['task'] + 1}/{len(PLAN)}: {task['court']} - предадена на друг работник, пропуска се")
+            ST["done_tasks"].append(f'{task["court"]} (предаден)')
+            ST.update(task=ST["task"] + 1, year_i=0, kind_i=0, n=1, misses=0, disc=0, empty_run=0)
+            save_state()
+            continue
+        log(f"Задача {ST['task'] + 1}/{len(PLAN)}: {task['court']}" + (f" (поета от {task['from']})" if task.get("from") else ""))
         if run_task(task):
             ST["done_tasks"].append(task["court"])
-            ST.update(task=ST["task"] + 1, year_i=0, kind_i=0, n=1, misses=0, disc=0)
+            ST.update(task=ST["task"] + 1, year_i=0, kind_i=0, n=1, misses=0, disc=0, empty_run=0)
             save_state()
         else:
             break
     mins = (time.time() - T0) / 60
-    log(f"Край: {COUNT['found']} акта, {COUNT['numbers']} номера, без заявка (обща номерация) {COUNT.get('shared_skip', 0)}, "
+    log(f"Край: {COUNT['found']} акта (от досваляне {COUNT.get('gap_found', 0)} дела), {COUNT['numbers']} номера, без заявка (обща номерация) {COUNT.get('shared_skip', 0)}, "
         f"пропуснати (друг вид дело) {COUNT['skipped']}, "
         f"{REQS} заявки за {mins:.0f} мин, в текущия цикъл {CYCLE}")
     commit(f"legalacts: {RUN_ID}" + (f" (паузи {PAUSED_MIN} мин)" if PAUSED_MIN else ""))
-    if ST["task"] < len(PLAN) and not STOP:   # при отказ от сайта - не; резервата на час пробва пак
+    if (ST["task"] < len(PLAN) or ST.get("gapq")) and not STOP:   # при отказ от сайта - не; резервата на час пробва пак
         dispatch_next()                   # верига: всяко пускане пуска следващото
     if PAUSED_MIN or STOP:
         send_alert("Архив legalacts: пускането приключи с пауза",
